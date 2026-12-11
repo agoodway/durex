@@ -11,7 +11,7 @@ defmodule Durex.Store.Postgres do
 
   @impl Durex.Store
   @spec write(String.t(), binary(), keyword()) :: :ok | {:error, term()}
-  def write(key, payload, opts) do
+  def write(key, payload, opts \\ []) do
     sql = """
     INSERT INTO $TABLE (key, payload, expires_at)
     VALUES ($1, $2, statement_timestamp() + $3::bigint * interval '1 second')

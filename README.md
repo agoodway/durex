@@ -67,7 +67,7 @@ and delegate its callbacks to the version shipped by Durex:
 defmodule MyApp.Repo.Migrations.AddDurexCheckpoints do
   use Ecto.Migration
 
-  def up, do: Durex.Store.Postgres.Migration.up(version: 1)
+  def up, do: Durex.Store.Postgres.Migration.up(version: 2)
   def down, do: Durex.Store.Postgres.Migration.down(version: 0)
 end
 ```
