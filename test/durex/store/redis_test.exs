@@ -55,4 +55,71 @@ defmodule Durex.Store.RedisTest do
       assert :ok = Redis.delete("durex:test:redis:nonexistent_#{System.unique_integer()}")
     end
   end
+
+  describe "per-call connection override" do
+    test "uses opts[:connection] even when app env is unset", %{
+      test_key: key,
+      conn_name: conn_name
+    } do
+      Application.delete_env(:durex, Durex.Store.Redis)
+
+      assert :ok = Redis.write(key, "override_val", connection: conn_name)
+      assert {:ok, "override_val"} = Redis.read(key, connection: conn_name)
+      assert :ok = Redis.delete(key, connection: conn_name)
+      assert {:ok, nil} = Redis.read(key, connection: conn_name)
+    end
+  end
+
+  describe "CAS operations" do
+    test "read_with_token/2 returns nil for missing key and {binary, token} when present", %{
+      test_key: key
+    } do
+      assert {:ok, nil} = Redis.read_with_token(key)
+
+      :ok = Redis.write(key, "v1")
+      assert {:ok, {"v1", token}} = Redis.read_with_token(key)
+      assert is_binary(token) and byte_size(token) == 40
+    end
+
+    test "write_cas/4 with :none creates once and conflicts on duplicate", %{
+      test_key: key,
+      conn_name: conn_name
+    } do
+      assert {:ok, token1} = Redis.write_cas(key, "initial", :none, ttl: 60)
+      assert {:error, :conflict} = Redis.write_cas(key, "duplicate", :none)
+
+      {:ok, ttl} = Redix.command(conn_name, ["TTL", key])
+      assert ttl > 0 and ttl <= 60
+
+      assert {:ok, {"initial", ^token1}} = Redis.read_with_token(key)
+    end
+
+    test "write_cas/4 updates on matching token and conflicts on stale token or missing key", %{
+      test_key: key,
+      conn_name: conn_name
+    } do
+      assert {:error, :conflict} = Redis.write_cas(key, "v1", "nonexistent_token")
+
+      {:ok, token1} = Redis.write_cas(key, "v1", :none)
+      {:ok, token2} = Redis.write_cas(key, "v2", token1, ttl: 120)
+      refute token1 == token2
+
+      assert {:error, :conflict} = Redis.write_cas(key, "v3", token1)
+      assert {:ok, {"v2", ^token2}} = Redis.read_with_token(key)
+
+      {:ok, ttl} = Redix.command(conn_name, ["TTL", key])
+      assert ttl > 0 and ttl <= 120
+    end
+  end
+
+  describe "ensure_ready/1" do
+    test "validates configuration and supports live PING probe", %{conn_name: conn_name} do
+      assert :ok = Redis.ensure_ready()
+      assert :ok = Redis.ensure_ready(probe: true)
+
+      Application.delete_env(:durex, Durex.Store.Redis)
+      assert {:error, :connection_not_configured} = Redis.ensure_ready()
+      assert :ok = Redis.ensure_ready(connection: conn_name, probe: true)
+    end
+  end
 end
