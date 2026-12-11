@@ -2,6 +2,7 @@ defmodule Durex.Store.TigrisTest do
   use ExUnit.Case, async: false
 
   alias Durex.Store.Tigris
+  alias Durex.Store.Tigris.Config
 
   @base_config [
     bucket: "my-bucket",
@@ -174,7 +175,7 @@ defmodule Durex.Store.TigrisTest do
       assert request.url.host == "my-bucket.t3.storage.dev"
       assert request.body == "payload"
       assert authorization_header(request) =~ "/auto/s3/aws4_request"
-      assert request.options[:retry] == false
+      assert is_function(request.options[:retry], 2)
     end
   end
 
@@ -348,6 +349,208 @@ defmodule Durex.Store.TigrisTest do
       assert request.url.query == nil
       assert request.url.fragment == nil
     end
+
+    test "redacts credentials from returned and rescued errors" do
+      adapter = fn _request ->
+        raise "failed with test-access-key and test-secret-key"
+      end
+
+      configure(adapter: adapter)
+
+      assert {:error, %RuntimeError{message: msg}} = Tigris.read("durex:app:mod:k1")
+      refute msg =~ "test-access-key"
+      refute msg =~ "test-secret-key"
+      assert msg =~ "[REDACTED]"
+    end
+  end
+
+  describe "strong consistency header" do
+    test "sends x-tigris-consistent: true by default on read, write, and delete" do
+      configure(adapter: request_adapter(body: "ok"))
+
+      assert :ok = Tigris.write("k1", "payload")
+      assert_receive {:request, put_req}
+      assert Req.Fields.get_values(put_req.headers, "x-tigris-consistent") == ["true"]
+
+      assert {:ok, "ok"} = Tigris.read("k1")
+      assert_receive {:request, get_req}
+      assert Req.Fields.get_values(get_req.headers, "x-tigris-consistent") == ["true"]
+
+      assert :ok = Tigris.delete("k1")
+      assert_receive {:request, del_req}
+      assert Req.Fields.get_values(del_req.headers, "x-tigris-consistent") == ["true"]
+    end
+
+    test "omits x-tigris-consistent when consistent: false via config or per-call opts" do
+      configure(consistent: false, adapter: request_adapter(body: "ok"))
+      assert {:ok, "ok"} = Tigris.read("k1")
+      assert_receive {:request, req1}
+      assert Req.Fields.get_values(req1.headers, "x-tigris-consistent") == []
+
+      configure(consistent: true, adapter: request_adapter(body: "ok"))
+      assert {:ok, "ok"} = Tigris.read("k1", consistent: false)
+      assert_receive {:request, req2}
+      assert Req.Fields.get_values(req2.headers, "x-tigris-consistent") == []
+    end
+  end
+
+  describe "bounded transient retries and SigV4 header reset" do
+    test "retries transient HTTP 503 responses and resets SigV4 headers on each attempt" do
+      test_pid = self()
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      adapter = fn request ->
+        attempt = Agent.get_and_update(counter, fn n -> {n + 1, n + 1} end)
+        send(test_pid, {:attempt, attempt, request})
+
+        if attempt < 3 do
+          {request, Req.Response.new(status: 503, body: "unavailable")}
+        else
+          {request, Req.Response.new(status: 200, body: "recovered")}
+        end
+      end
+
+      configure(adapter: adapter, max_retries: 2, retry_delay: fn _ -> 0 end)
+
+      assert {:ok, "recovered"} = Tigris.read("k1")
+      assert_receive {:attempt, 1, req1}
+      assert_receive {:attempt, 2, req2}
+      assert_receive {:attempt, 3, req3}
+
+      for req <- [req1, req2, req3] do
+        assert length(Req.Fields.get_values(req.headers, "authorization")) == 1
+        assert length(Req.Fields.get_values(req.headers, "x-amz-date")) == 1
+        assert length(Req.Fields.get_values(req.headers, "x-amz-content-sha256")) == 1
+        refute authorization_header(req) =~ "SignedHeaders=authorization"
+      end
+
+      Agent.stop(counter)
+    end
+
+    test "retries transient transport errors and HTTP/2 unprocessed errors" do
+      {:ok, counter} = Agent.start_link(fn -> 0 end)
+
+      adapter = fn request ->
+        attempt = Agent.get_and_update(counter, fn n -> {n + 1, n + 1} end)
+
+        case attempt do
+          1 -> {request, %Req.TransportError{reason: :timeout}}
+          2 -> {request, %Req.HTTPError{protocol: :http2, reason: :unprocessed}}
+          3 -> {request, Req.Response.new(status: 200, body: "ok")}
+        end
+      end
+
+      configure(adapter: adapter, max_retries: 2, retry_delay: fn _ -> 0 end)
+      assert {:ok, "ok"} = Tigris.read("k1")
+      Agent.stop(counter)
+    end
+
+    test "does not retry non-transient statuses like 403 or 412" do
+      test_pid = self()
+
+      adapter = fn request ->
+        send(test_pid, :called)
+        {request, Req.Response.new(status: 403)}
+      end
+
+      configure(adapter: adapter, max_retries: 2, retry_delay: fn _ -> 0 end)
+      assert {:error, {:unexpected_status, 403}} = Tigris.read("k1")
+      assert_receive :called
+      refute_receive :called
+    end
+
+    test "respects max_retries: 0 and retry_timeout_ms deadline" do
+      test_pid = self()
+
+      adapter = fn request ->
+        send(test_pid, :called)
+        {request, Req.Response.new(status: 503)}
+      end
+
+      configure(adapter: adapter, max_retries: 0)
+      assert {:error, {:unexpected_status, 503}} = Tigris.read("k1")
+      assert_receive :called
+      refute_receive :called
+
+      configure(
+        adapter: adapter,
+        max_retries: 3,
+        retry_timeout_ms: 50,
+        retry_delay: fn _ -> 100 end
+      )
+
+      assert {:error, {:unexpected_status, 503}} = Tigris.read("k1")
+      assert_receive :called
+      refute_receive :called
+    end
+  end
+
+  describe "CAS operations" do
+    test "read_with_token/2 extracts ETag and returns nil on 404 or expired" do
+      configure(adapter: request_adapter(body: "data", headers: [{"etag", ~s("abc123")}]))
+      assert {:ok, {"data", ~s("abc123")}} = Tigris.read_with_token("k1")
+
+      configure(adapter: request_adapter(status: 404))
+      assert {:ok, nil} = Tigris.read_with_token("k1")
+
+      configure(adapter: request_adapter(body: "data", headers: []))
+      assert {:error, :missing_etag} = Tigris.read_with_token("k1")
+    end
+
+    test "write_cas/4 sends If-None-Match or If-Match and maps 409/412 to :conflict" do
+      configure(adapter: request_adapter(status: 200, headers: [{"etag", ~s("v1")}]))
+      assert {:ok, ~s("v1")} = Tigris.write_cas("k1", "payload", :none)
+      assert_receive {:request, req_none}
+      assert Req.Fields.get_values(req_none.headers, "if-none-match") == ["*"]
+
+      configure(adapter: request_adapter(status: 200, headers: [{"etag", ~s("v2")}]))
+      assert {:ok, ~s("v2")} = Tigris.write_cas("k1", "payload2", ~s("v1"))
+      assert_receive {:request, req_match}
+      assert Req.Fields.get_values(req_match.headers, "if-match") == [~s("v1")]
+
+      for status <- [409, 412] do
+        configure(adapter: request_adapter(status: status))
+        assert {:error, :conflict} = Tigris.write_cas("k1", "payload", ~s("stale"))
+      end
+    end
+  end
+
+  describe "per-call config, caching, redaction, and ensure_ready/1" do
+    test "supports per-call overrides and invalidates config cache on changes" do
+      configure(bucket: "bucket-a", prefix: "a", adapter: request_adapter(body: "ok"))
+      assert {:ok, "ok"} = Tigris.read("k1")
+      assert_receive {:request, req1}
+      assert req1.url.host == "bucket-a.t3.storage.dev"
+      assert req1.url.path == "/a/k1"
+
+      assert {:ok, "ok"} = Tigris.read("k1", bucket: "bucket-b", prefix: "b")
+      assert_receive {:request, req2}
+      assert req2.url.host == "bucket-b.t3.storage.dev"
+      assert req2.url.path == "/b/k1"
+    end
+
+    test "Config inspect redacts credentials" do
+      {:ok, cfg} = Config.from_opts(@base_config)
+      inspected = inspect(cfg)
+
+      assert inspected =~ "my-bucket"
+      refute inspected =~ "test-access-key"
+      refute inspected =~ "test-secret-key"
+    end
+
+    test "ensure_ready/1 validates config and probes bucket with HEAD when probe: true" do
+      Application.delete_env(:durex, Durex.Store.Tigris)
+      assert {:error, {:missing_config, :bucket}} = Tigris.ensure_ready()
+
+      configure(adapter: request_adapter(status: 200))
+      assert :ok = Tigris.ensure_ready()
+      refute_receive {:request, _}
+
+      assert :ok = Tigris.ensure_ready(probe: true)
+      assert_receive {:request, head_req}
+      assert head_req.method == :head
+      assert head_req.url.path == "/"
+    end
   end
 
   @spec configure(keyword()) :: :ok
@@ -359,6 +562,7 @@ defmodule Durex.Store.TigrisTest do
       :durex,
       Durex.Store.Tigris,
       @base_config
+      |> Keyword.put_new(:retry_delay, fn _ -> 0 end)
       |> Keyword.merge(opts)
       |> Keyword.put(:req_options, Keyword.put(req_options, :adapter, adapter))
     )

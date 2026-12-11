@@ -36,6 +36,11 @@ defmodule Durex.IntegrationTest do
     end
 
     @impl GenServer
+    def handle_call(:get_sync_info, _from, state) do
+      {:reply, Durex.sync_info(__MODULE__), state}
+    end
+
+    @impl GenServer
     def handle_call({:set_counter, n}, _from, state) do
       {:reply, :ok, %{state | counter: n}}
     end
@@ -540,23 +545,26 @@ defmodule Durex.IntegrationTest do
   end
 
   describe "handle_info(:__durex_sync__)" do
-    test "updates timer_ref and last_checkpoint_at in state" do
+    test "updates timer_ref and last_checkpoint_at in process bookkeeping without mutating state" do
       user_id = "sync_state_#{System.unique_integer([:positive])}"
       {:ok, pid} = TestServer.start_link(user_id: user_id)
 
       full_state = GenServer.call(pid, :get_full_state)
-      assert full_state.__durex__.last_checkpoint_at == nil
-      initial_ref = full_state.__durex__.timer_ref
+      refute Map.has_key?(full_state, :__durex__)
+
+      info = GenServer.call(pid, :get_sync_info)
+      assert info.last_checkpoint_at == nil
+      initial_ref = info.timer_ref
       assert is_reference(initial_ref)
 
       # Trigger the sync via the actual handle_info path
       send(pid, :__durex_sync__)
       _ = GenServer.call(pid, :get_state)
 
-      updated_state = GenServer.call(pid, :get_full_state)
-      assert is_integer(updated_state.__durex__.last_checkpoint_at)
-      assert is_reference(updated_state.__durex__.timer_ref)
-      assert updated_state.__durex__.timer_ref != initial_ref
+      updated_info = GenServer.call(pid, :get_sync_info)
+      assert is_integer(updated_info.last_checkpoint_at)
+      assert is_reference(updated_info.timer_ref)
+      assert updated_info.timer_ref != initial_ref
 
       GenServer.stop(pid)
     end
@@ -667,13 +675,14 @@ defmodule Durex.IntegrationTest do
   end
 
   describe "start_sync" do
-    test "stashes correct bookkeeping in state" do
+    test "stores bookkeeping in process dictionary without mutating state" do
       user_id = "start_sync_#{System.unique_integer([:positive])}"
       {:ok, pid} = TestServer.start_link(user_id: user_id)
 
       full_state = GenServer.call(pid, :get_full_state)
-      durex = full_state.__durex__
+      refute Map.has_key?(full_state, :__durex__)
 
+      durex = GenServer.call(pid, :get_sync_info)
       assert durex.interval == 5_000
       assert is_reference(durex.timer_ref)
       assert durex.last_checkpoint_at == nil
@@ -682,7 +691,9 @@ defmodule Durex.IntegrationTest do
     end
 
     test "raises if called twice" do
-      assert_raise ArgumentError, ~r/already contains :__durex__/, fn ->
+      on_exit(fn -> Durex.stop_sync(TestServer) end)
+
+      assert_raise ArgumentError, ~r/periodic sync is already running/, fn ->
         state = %{user_id: "test"}
         state = Durex.start_sync(TestServer, state)
         Durex.start_sync(TestServer, state)

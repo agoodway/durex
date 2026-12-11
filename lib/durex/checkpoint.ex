@@ -42,6 +42,14 @@ defmodule Durex.Checkpoint do
   end
 
   @doc """
+  Computes a deterministic SHA-256 hash of a serialized state map for dirty-state checks.
+  """
+  @spec hash(map()) :: binary()
+  def hash(data) when is_map(data) do
+    :crypto.hash(:sha256, :erlang.term_to_binary(data, [:deterministic]))
+  end
+
+  @doc """
   Decodes a JSON envelope and checks the version tag.
 
   Returns `{:ok, map}` if version matches, `{:ok, nil}` if version mismatches
@@ -63,32 +71,55 @@ defmodule Durex.Checkpoint do
   """
   @spec decode_detailed(binary() | nil, pos_integer()) ::
           {:ok, map()} | {:conflict, Durex.restore_conflict_reason()}
-  def decode_detailed(nil, _version), do: {:conflict, :missing_checkpoint}
+  def decode_detailed(binary, version) do
+    case decode_envelope(binary, version) do
+      {:ok, data} -> {:ok, data}
+      {:conflict, reason, _opts} -> {:conflict, reason}
+    end
+  end
 
-  def decode_detailed(binary, version) when is_binary(binary) do
+  @doc """
+  Decodes a JSON envelope and returns conflict details along with context options.
+
+  For version mismatches with a valid map payload, `opts` includes `[data: stored_data]`
+  so callers can migrate older checkpoint schemas.
+  """
+  @spec decode_envelope(binary() | nil, pos_integer()) ::
+          {:ok, map()} | {:conflict, Durex.restore_conflict_reason(), keyword()}
+  def decode_envelope(nil, _version), do: {:conflict, :missing_checkpoint, []}
+
+  def decode_envelope(binary, version) when is_binary(binary) do
     case Jason.decode(binary) do
       {:ok, %{"v" => ^version, "d" => data}} when is_map(data) ->
         {:ok, data}
 
       {:ok, %{"v" => ^version, "d" => _non_map}} = {:ok, decoded} ->
         Logger.warning("[Durex] Stored checkpoint has invalid envelope format. Discarding.")
-        {:conflict, {:invalid_envelope, decoded}}
+        {:conflict, {:invalid_envelope, decoded}, []}
 
-      {:ok, %{"v" => stored_version, "d" => _data}} ->
+      {:ok, %{"v" => stored_version, "d" => data}} when is_map(data) ->
         Logger.warning(
           "[Durex] Version mismatch: stored=#{stored_version}, expected=#{version}. " <>
             "Discarding stale checkpoint."
         )
 
-        {:conflict, {:version_mismatch, version, stored_version}}
+        {:conflict, {:version_mismatch, version, stored_version}, [data: data]}
+
+      {:ok, %{"v" => stored_version, "d" => _non_map}} ->
+        Logger.warning(
+          "[Durex] Version mismatch: stored=#{stored_version}, expected=#{version}. " <>
+            "Discarding stale checkpoint."
+        )
+
+        {:conflict, {:version_mismatch, version, stored_version}, []}
 
       {:ok, decoded} ->
         Logger.warning("[Durex] Stored checkpoint has invalid envelope format. Discarding.")
-        {:conflict, {:invalid_envelope, decoded}}
+        {:conflict, {:invalid_envelope, decoded}, []}
 
       {:error, reason} ->
         Logger.warning("[Durex] Failed to decode checkpoint JSON. Discarding corrupted data.")
-        {:conflict, {:corrupted_json, reason}}
+        {:conflict, {:corrupted_json, reason}, []}
     end
   end
 
