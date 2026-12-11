@@ -179,4 +179,33 @@ defmodule Durex.CheckpointTest do
       assert log =~ "Failed to decode"
     end
   end
+
+  describe "decode_envelope/2" do
+    test "returns stored data in opts on version mismatch" do
+      payload = Jason.encode!(%{"v" => 1, "d" => %{"count" => 42}})
+
+      {result, log} =
+        with_log(fn ->
+          Checkpoint.decode_envelope(payload, 2)
+        end)
+
+      assert {:conflict, {:version_mismatch, 2, 1}, [data: %{"count" => 42}]} = result
+      assert log =~ "Version mismatch"
+    end
+
+    test "returns empty opts for non-version conflicts" do
+      assert {:conflict, :missing_checkpoint, []} = Checkpoint.decode_envelope(nil, 1)
+    end
+  end
+
+  describe "hash/1" do
+    test "produces deterministic SHA-256 digests regardless of map construction order" do
+      map_a = Map.new([{:a, 1}, {:b, 2}, {:c, %{x: 10, y: 20}}])
+      map_b = Map.new([{:c, %{y: 20, x: 10}}, {:b, 2}, {:a, 1}])
+
+      assert Checkpoint.hash(map_a) == Checkpoint.hash(map_b)
+      assert byte_size(Checkpoint.hash(map_a)) == 32
+      refute Checkpoint.hash(map_a) == Checkpoint.hash(%{a: 1, b: 3})
+    end
+  end
 end
