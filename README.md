@@ -51,6 +51,36 @@ For production, source Tigris credentials from your host application's `runtime.
 
 Tigris endpoints must be HTTPS origin URLs with a scheme, host, and optional port only, such as `"https://objects.example.com:8443"`. Paths, query strings, fragments, userinfo, and plain HTTP endpoints are rejected. Bucket names must be DNS-compatible because they are used in virtual-hosted object URLs.
 
+## PostgreSQL checkpoint store
+
+Add `:ecto_evolver` (`~> 0.1.0`), `:ecto_sql` and `:postgrex` to your
+application and configure an existing PostgreSQL repo:
+
+```elixir
+config :durex, Durex.Store.Postgres, repo: MyApp.Repo
+```
+
+Generate a host migration with `mix ecto.gen.migration add_durex_checkpoints`
+and delegate its callbacks to the version shipped by Durex:
+
+```elixir
+defmodule MyApp.Repo.Migrations.AddDurexCheckpoints do
+  use Ecto.Migration
+
+  def up, do: Durex.Store.Postgres.Migration.up(version: 1)
+  def down, do: Durex.Store.Postgres.Migration.down(version: 0)
+end
+```
+
+Run `mix ecto.migrate` and select `store: Durex.Store.Postgres` in your
+`use Durex` options. The default table is `durex.checkpoints`. For a custom
+schema, pass the same `:prefix` to both migration callbacks and the store
+configuration. Rolling back the initial migration drops the checkpoint table.
+
+Each write replaces the payload and expiration for its key. Reads treat expired
+rows as missing. Applications that need to reclaim expired rows can periodically
+run `DELETE FROM durex.checkpoints WHERE expires_at <= statement_timestamp()`.
+
 ## Redis Connection Ownership
 
 Durex does **not** start or manage Redis connections. Your application must start a named Redix process in its supervision tree:

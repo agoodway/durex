@@ -35,6 +35,9 @@ defmodule Durex.MixProject do
       {:jason, "~> 1.4"},
       {:redix, "~> 1.5", optional: true},
       {:req, "~> 0.5", optional: true},
+      {:ecto_evolver, "~> 0.1.0", optional: true},
+      {:ecto_sql, "~> 3.13", optional: true},
+      {:postgrex, "~> 0.19", optional: true},
 
       # Code Quality
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
